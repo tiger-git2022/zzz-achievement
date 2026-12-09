@@ -176,12 +176,20 @@ class AppUpdater(context: Context) {
      * Releases from before the manifest existed fall back to the API.
      */
     private suspend fun fetchLatestRelease(): ReleaseInfo = withContext(Dispatchers.IO) {
-        fetchUpdateManifest() ?: fetchFromApi()
+        try {
+            fetchUpdateManifest(ProxyUpdateManifestUrl, ProxyRepository)
+                ?: fetchFromApi(ProxyLatestReleaseUrl, useProxy = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            fetchUpdateManifest(UpdateManifestUrl, Repository)
+                ?: fetchFromApi(LatestReleaseUrl, useProxy = false)
+        }
     }
 
-    private fun fetchUpdateManifest(): ReleaseInfo? {
+    private fun fetchUpdateManifest(manifestUrl: String, repository: String): ReleaseInfo? {
         val request = Request.Builder()
-            .url(UpdateManifestUrl)
+            .url(manifestUrl)
             .header("User-Agent", "zzz-achievement/$currentVersionName")
             .build()
         val body = client.newCall(request).execute().use { response ->
@@ -191,12 +199,12 @@ class AppUpdater(context: Context) {
             }
             response.body?.string() ?: throw IOException("响应为空")
         }
-        return parseUpdateManifest(body)
+        return parseUpdateManifest(body, repository)
     }
 
-    private fun fetchFromApi(): ReleaseInfo {
+    private fun fetchFromApi(apiUrl: String, useProxy: Boolean): ReleaseInfo {
         val request = Request.Builder()
-            .url(LatestReleaseUrl)
+            .url(apiUrl)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "zzz-achievement/$currentVersionName")
@@ -210,10 +218,10 @@ class AppUpdater(context: Context) {
             }
             response.body?.string() ?: throw IOException("响应为空")
         }
-        return parseRelease(JSONObject(body))
+        return parseRelease(JSONObject(body), useProxy)
     }
 
-    private fun parseRelease(json: JSONObject): ReleaseInfo {
+    private fun parseRelease(json: JSONObject, useProxy: Boolean): ReleaseInfo {
         val tagName = json.getString("tag_name")
         checkVersion(tagName)
         val assets = json.optJSONArray("assets")
@@ -222,16 +230,35 @@ class AppUpdater(context: Context) {
             .firstOrNull { it.optString("name").endsWith(".apk", ignoreCase = true) }
             ?: throw IOException("$tagName 没有 APK 文件")
         val digest = apkAsset.stringOrEmpty("digest")
+        val rawUrl = apkAsset.getString("browser_download_url")
+        val apkUrl = if (useProxy && rawUrl.startsWith("https://github.com/")) {
+            ProxyGithubPrefix + rawUrl.removePrefix("https://github.com/")
+        } else {
+            rawUrl
+        }
         return ReleaseInfo(
             tagName = tagName,
             notes = json.stringOrEmpty("body").trim(),
-            apkUrl = apkAsset.getString("browser_download_url"),
+            apkUrl = apkUrl,
             apkSize = apkAsset.optLong("size", -1L),
             apkSha256 = digest.takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:")?.lowercase(),
         )
     }
 
     private suspend fun downloadApk(release: ReleaseInfo): File = withContext(Dispatchers.IO) {
+        try {
+            downloadApkFrom(release, release.apkUrl)
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            ensureActive()
+            if (!release.apkUrl.startsWith(ProxyGithubPrefix)) throw failure
+            val directUrl = "https://github.com/" + release.apkUrl.removePrefix(ProxyGithubPrefix)
+            downloadApkFrom(release, directUrl)
+        }
+    }
+
+    private suspend fun downloadApkFrom(release: ReleaseInfo, apkUrl: String): File = withContext(Dispatchers.IO) {
         val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val target = File(dir, "zzz-achievement-${release.tagName}.apk")
@@ -239,7 +266,7 @@ class AppUpdater(context: Context) {
         val partial = File.createTempFile("download-", ".part", dir)
         val sha256 = MessageDigest.getInstance("SHA-256")
         var downloaded = 0L
-        val call = client.newCall(Request.Builder().url(release.apkUrl).build())
+        val call = client.newCall(Request.Builder().url(apkUrl).build())
         downloadCall = call
 
         try {
@@ -300,15 +327,20 @@ class AppUpdater(context: Context) {
     private fun JSONObject.stringOrEmpty(name: String): String = if (isNull(name)) "" else optString(name)
 
     internal companion object {
+        private const val ProxyOrigin = "https://gh.19890704.xyz"
+        private const val ProxyGithubPrefix = "$ProxyOrigin/github/"
         private const val Repository = "https://github.com/tiger-git2022/zzz-achievement"
+        private const val ProxyRepository = "${ProxyGithubPrefix}tiger-git2022/zzz-achievement"
         private const val UpdateManifestUrl = "$Repository/releases/latest/download/update.json"
+        private const val ProxyUpdateManifestUrl = "$ProxyRepository/releases/latest/download/update.json"
         private const val LatestReleaseUrl = "https://api.github.com/repos/tiger-git2022/zzz-achievement/releases/latest"
+        private const val ProxyLatestReleaseUrl = "$ProxyOrigin/api/repos/tiger-git2022/zzz-achievement/releases/latest"
         private const val AutoCheckIntervalMillis = 24 * 60 * 60 * 1000L
         private const val KeyLastCheck = "last_check_epoch_millis"
         private const val KeyIgnoredTag = "ignored_tag"
 
         /** update.json: {"tag_name", "body", "apk": {"name", "size", "sha256"}}, written by the release workflow. */
-        fun parseUpdateManifest(body: String): ReleaseInfo {
+        fun parseUpdateManifest(body: String, repository: String = Repository): ReleaseInfo {
             val json = JSONObject(body)
             val tagName = checkVersion(json.getString("tag_name"))
             val apk = json.getJSONObject("apk")
@@ -316,7 +348,7 @@ class AppUpdater(context: Context) {
             return ReleaseInfo(
                 tagName = tagName,
                 notes = json.optString("body").trim(),
-                apkUrl = "$Repository/releases/download/$tagName/$name",
+                apkUrl = "$repository/releases/download/$tagName/$name",
                 apkSize = apk.optLong("size", -1L),
                 apkSha256 = apk.optString("sha256").takeIf { it.length == 64 }?.lowercase(),
             )

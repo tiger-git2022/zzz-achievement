@@ -1,6 +1,9 @@
 package com.local.stardbzzz.data.update
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdateManifestTest {
@@ -21,5 +24,22 @@ class UpdateManifestTest {
         )
         assertEquals(52258883L, release.apkSize)
         assertEquals("fb1e6f1dfa905aa7baf0a1a2f9225ba302dd49b01085dc7afd30f4fe2b6dcb35", release.apkSha256)
+    }
+
+    @Test
+    fun slowProxyPolicyAbortsOnlyAfterWarmupAndRewritesProxyUrl() {
+        val slow = 50L * 1024
+        val fast = 500L * 1024
+        assertFalse(AppUpdater.shouldAbortSlowProxy(seconds = 7, speedBytesPerSec = slow))
+        assertTrue(AppUpdater.shouldAbortSlowProxy(seconds = 8, speedBytesPerSec = slow))
+        assertFalse(AppUpdater.shouldAbortSlowProxy(seconds = 20, speedBytesPerSec = fast))
+
+        assertEquals(
+            "https://github.com/tiger-git2022/zzz-achievement/releases/download/v2.1.1/app.apk",
+            AppUpdater.toDirectGithubUrl("https://gh.19890704.xyz/github/tiger-git2022/zzz-achievement/releases/download/v2.1.1/app.apk"),
+        )
+        assertNull(
+            AppUpdater.toDirectGithubUrl("https://github.com/tiger-git2022/zzz-achievement/releases/download/v2.1.1/app.apk"),
+        )
     }
 }

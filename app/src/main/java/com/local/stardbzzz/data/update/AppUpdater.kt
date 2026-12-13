@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -26,9 +29,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class ReleaseInfo(
     val tagName: String,
@@ -58,6 +64,10 @@ class AppUpdater(context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+    private val directProbeClient = client.newBuilder()
+        .connectTimeout(DirectProbeTimeoutSeconds, TimeUnit.SECONDS)
+        .readTimeout(DirectProbeTimeoutSeconds, TimeUnit.SECONDS)
         .build()
     private var downloadJob: Job? = null
     @Volatile private var downloadCall: Call? = null
@@ -246,68 +256,49 @@ class AppUpdater(context: Context) {
     }
 
     private suspend fun downloadApk(release: ReleaseInfo): File = withContext(Dispatchers.IO) {
-        try {
-            downloadApkFrom(release, release.apkUrl)
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (failure: Exception) {
-            ensureActive()
-            if (!release.apkUrl.startsWith(ProxyGithubPrefix)) throw failure
-            val directUrl = "https://github.com/" + release.apkUrl.removePrefix(ProxyGithubPrefix)
-            downloadApkFrom(release, directUrl)
-        }
-    }
-
-    private suspend fun downloadApkFrom(release: ReleaseInfo, apkUrl: String): File = withContext(Dispatchers.IO) {
         val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val target = File(dir, "zzz-achievement-${release.tagName}.apk")
         // Unique per attempt so a cancelled download's cleanup can't delete a newer one's file.
         val partial = File.createTempFile("download-", ".part", dir)
-        val sha256 = MessageDigest.getInstance("SHA-256")
-        var downloaded = 0L
-        val call = client.newCall(Request.Builder().url(apkUrl).build())
-        downloadCall = call
 
         try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                val body = response.body ?: throw IOException("响应为空")
-                val total = body.contentLength().takeIf { it > 0 } ?: release.apkSize
-                var lastReportedPercent = -1
-                body.byteStream().use { input ->
-                    partial.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            sha256.update(buffer, 0, read)
-                            downloaded += read
-                            val percent = if (total > 0) (downloaded * 100 / total).toInt() else -1
-                            if (percent != lastReportedPercent || total <= 0) {
-                                lastReportedPercent = percent
-                                // Don't resurrect the progress dialog after cancelDownload() reset the state.
-                                _state.update { current ->
-                                    if (current is UpdateState.Downloading && current.release == release) {
-                                        UpdateState.Downloading(release, downloaded, total)
-                                    } else {
-                                        current
-                                    }
-                                }
-                            }
-                        }
+            val directUrl = toDirectGithubUrl(release.apkUrl)
+            if (directUrl == null) {
+                downloadToPartial(release, release.apkUrl, partial, abortIfSlowProxy = false, directProbe = false)
+            } else {
+                try {
+                    downloadToPartial(release, release.apkUrl, partial, abortIfSlowProxy = true, directProbe = false)
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (_: ProxySlowException) {
+                    // Keep already-downloaded bytes and resume from GitHub directly; if GitHub is unreachable (no VPN),
+                    // return to the proxy without the slow-proxy speed floor so the download still finishes.
+                    try {
+                        downloadToPartial(release, directUrl, partial, abortIfSlowProxy = false, directProbe = true)
+                    } catch (directError: CancellationException) {
+                        throw directError
+                    } catch (_: Exception) {
+                        ensureActive()
+                        downloadToPartial(release, release.apkUrl, partial, abortIfSlowProxy = false, directProbe = false)
                     }
+                } catch (_: Exception) {
+                    ensureActive()
+                    partial.delete()
+                    reportProgress(release, 0L, release.apkSize)
+                    downloadToPartial(release, directUrl, partial, abortIfSlowProxy = false, directProbe = false)
                 }
             }
 
+            val downloaded = partial.length()
             if (release.apkSize > 0 && downloaded != release.apkSize) {
                 throw IOException("文件不完整（$downloaded / ${release.apkSize} 字节）")
             }
-            val actualSha256 = sha256.digest().joinToString("") { "%02x".format(it) }
-            if (release.apkSha256 != null && release.apkSha256 != actualSha256) {
-                throw IOException("文件校验失败")
+            if (release.apkSha256 != null) {
+                val actualSha256 = sha256Hex(partial)
+                if (release.apkSha256 != actualSha256) {
+                    throw IOException("文件校验失败")
+                }
             }
             val packageName = appContext.packageManager.getPackageArchiveInfo(partial.path, 0)?.packageName
             if (packageName != appContext.packageName) {
@@ -319,10 +310,152 @@ class AppUpdater(context: Context) {
         } catch (failure: Throwable) {
             partial.delete()
             throw failure
+        }
+    }
+
+    private suspend fun downloadToPartial(
+        release: ReleaseInfo,
+        apkUrl: String,
+        partial: File,
+        abortIfSlowProxy: Boolean,
+        directProbe: Boolean,
+    ) {
+        var retriedAfterRangeError = false
+        while (true) {
+            val saved = if (partial.isFile) partial.length() else 0L
+            val retryFromStart = downloadOnce(
+                release = release,
+                apkUrl = apkUrl,
+                partial = partial,
+                saved = saved,
+                abortIfSlowProxy = abortIfSlowProxy,
+                directProbe = directProbe,
+            )
+            if (!retryFromStart) return
+            if (retriedAfterRangeError) throw IOException("HTTP 416")
+            retriedAfterRangeError = true
+            partial.delete()
+            reportProgress(release, 0L, release.apkSize)
+        }
+    }
+
+    private suspend fun downloadOnce(
+        release: ReleaseInfo,
+        apkUrl: String,
+        partial: File,
+        saved: Long,
+        abortIfSlowProxy: Boolean,
+        directProbe: Boolean,
+    ): Boolean = coroutineScope {
+        val activeClient = if (directProbe) directProbeClient else client
+        val request = Request.Builder()
+            .url(apkUrl)
+            .apply {
+                if (saved > 0) header("Range", "bytes=$saved-")
+            }
+            .build()
+        val call = activeClient.newCall(request)
+        downloadCall = call
+        val bytesThisAttempt = AtomicLong(0L)
+        val abortedForSlowProxy = AtomicBoolean(false)
+        val slowAbortSpeed = AtomicLong(0L)
+        val cancelHandle = coroutineContext.job.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        val slowWatchdog = if (abortIfSlowProxy) {
+            launch {
+                val samples = ArrayDeque<Long>()
+                var seconds = 0
+                while (true) {
+                    delay(1_000L)
+                    seconds++
+                    samples.addLast(bytesThisAttempt.get())
+                    if (samples.size > SpeedWindowSeconds + 1) samples.removeFirst()
+                    if (samples.size <= SpeedWindowSeconds) continue
+                    val speed = (samples.last() - samples.first()) / SpeedWindowSeconds
+                    if (shouldAbortSlowProxy(seconds, speed)) {
+                        slowAbortSpeed.set(speed)
+                        abortedForSlowProxy.set(true)
+                        call.cancel()
+                        break
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        try {
+            call.execute().use { response ->
+                if (response.code == 416 && saved > 0) return@coroutineScope true
+                val append = saved > 0 && response.code == 206
+                if (response.code != 200 && !append) throw IOException("HTTP ${response.code}")
+                val body = response.body ?: throw IOException("响应为空")
+                val startOffset = if (append) saved else 0L
+                val bodyLength = body.contentLength()
+                val total = if (bodyLength > 0) startOffset + bodyLength else release.apkSize
+                var lastReportedPercent = -1
+                body.byteStream().use { input ->
+                    FileOutputStream(partial, append).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            ensureActive()
+                            if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            val received = bytesThisAttempt.addAndGet(read.toLong())
+                            val downloaded = startOffset + received
+                            val percent = if (total > 0) (downloaded * 100 / total).toInt() else -1
+                            if (percent != lastReportedPercent || total <= 0) {
+                                lastReportedPercent = percent
+                                reportProgress(release, downloaded, total)
+                            }
+                        }
+                    }
+                }
+                if (bodyLength > 0 && bytesThisAttempt.get() != bodyLength) {
+                    if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+                    throw IOException("文件不完整（${startOffset + bytesThisAttempt.get()} / $total 字节）")
+                }
+            }
+            false
+        } catch (failure: IOException) {
+            ensureActive()
+            if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+            throw failure
         } finally {
+            slowWatchdog?.cancel()
+            cancelHandle.dispose()
             if (downloadCall === call) downloadCall = null
         }
     }
+
+    private fun reportProgress(release: ReleaseInfo, downloaded: Long, total: Long) {
+        // Don't resurrect the progress dialog after cancelDownload() reset the state.
+        _state.update { current ->
+            if (current is UpdateState.Downloading && current.release == release) {
+                UpdateState.Downloading(release, downloaded, total)
+            } else {
+                current
+            }
+        }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                sha256.update(buffer, 0, read)
+            }
+        }
+        return sha256.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private class ProxySlowException(speed: Long) : IOException("Proxy download too slow ($speed B/s)")
 
     private fun JSONObject.stringOrEmpty(name: String): String = if (isNull(name)) "" else optString(name)
 
@@ -338,6 +471,20 @@ class AppUpdater(context: Context) {
         private const val AutoCheckIntervalMillis = 24 * 60 * 60 * 1000L
         private const val KeyLastCheck = "last_check_epoch_millis"
         private const val KeyIgnoredTag = "ignored_tag"
+        private const val ProxyMinSpeedBytesPerSec = 200L * 1024
+        private const val ProxySlowWarmupSeconds = 8
+        private const val SpeedWindowSeconds = 5
+        private const val DirectProbeTimeoutSeconds = 10L
+
+        internal fun toDirectGithubUrl(url: String): String? =
+            if (url.startsWith(ProxyGithubPrefix)) {
+                "https://github.com/" + url.removePrefix(ProxyGithubPrefix)
+            } else {
+                null
+            }
+
+        internal fun shouldAbortSlowProxy(seconds: Int, speedBytesPerSec: Long): Boolean =
+            seconds >= ProxySlowWarmupSeconds && speedBytesPerSec < ProxyMinSpeedBytesPerSec
 
         /** update.json: {"tag_name", "body", "apk": {"name", "size", "sha256"}}, written by the release workflow. */
         fun parseUpdateManifest(body: String, repository: String = Repository): ReleaseInfo {
